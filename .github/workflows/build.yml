@@ -1,0 +1,577 @@
+name: Build mod
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p "$(dirname "settings.gradle")"
+          cat > 'settings.gradle' <<'END_OF_FILE'
+          pluginManagement {
+          	repositories {
+          		maven { url = 'https://maven.fabricmc.net/' }
+          		mavenCentral()
+          		gradlePluginPortal()
+          	}
+          }
+          rootProject.name = 'enchantpicker'
+          END_OF_FILE
+          mkdir -p "$(dirname "gradle.properties")"
+          cat > 'gradle.properties' <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=26.4
+          loader_version=0.20.1
+          loom_version=1.19-SNAPSHOT
+          fabric_api_version=0.169.2+26.4
+          mod_version=1.1.0
+          END_OF_FILE
+          mkdir -p "$(dirname "build.gradle")"
+          cat > 'build.gradle' <<'END_OF_FILE'
+          plugins {
+          	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+          }
+
+          version = "${project.mod_version}+${project.minecraft_version}"
+          group = 'com.enchantpicker'
+          base { archivesName = 'enchantpicker' }
+
+          dependencies {
+          	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+          	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+          	def modVersion = project.version.toString()
+          	inputs.property 'version', modVersion
+          	filesMatching('fabric.mod.json') { expand 'version': modVersion }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+          	it.options.release = 25
+          	it.options.encoding = 'UTF-8'
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/java/com/enchantpicker/EnchantPicker.java")"
+          cat > 'src/main/java/com/enchantpicker/EnchantPicker.java' <<'END_OF_FILE'
+          package com.enchantpicker;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Registry;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.SimpleMenuProvider;
+          import net.minecraft.world.flag.FeatureFlagSet;
+          import net.minecraft.world.inventory.ContainerLevelAccess;
+          import net.minecraft.world.inventory.MenuType;
+          import net.minecraft.world.level.block.Blocks;
+
+          public class EnchantPicker implements ModInitializer {
+          	public static final MenuType<PickerMenu> MENU = Registry.register(
+          			BuiltInRegistries.MENU,
+          			Identifier.fromNamespaceAndPath("enchantpicker", "picker"),
+          			new MenuType<>(PickerMenu::new, FeatureFlagSet.of()));
+
+          	@Override
+          	public void onInitialize() {
+          		UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+          			BlockPos pos = hit.getBlockPos();
+          			if (player.isSpectator() || !level.getBlockState(pos).is(Blocks.ENCHANTING_TABLE)) {
+          				return InteractionResult.PASS;
+          			}
+          			// Sneaking with something in hand keeps the vanilla behaviour (placing blocks).
+          			boolean holding = !player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty();
+          			if (player.isSecondaryUseActive() && holding) {
+          				return InteractionResult.PASS;
+          			}
+          			if (!level.isClientSide()) {
+          				player.openMenu(new SimpleMenuProvider(
+          						(id, inventory, p) -> new PickerMenu(id, inventory, ContainerLevelAccess.create(level, pos)),
+          						Component.translatable("enchantpicker.title")));
+          			}
+          			return InteractionResult.SUCCESS;
+          		});
+          	}
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/java/com/enchantpicker/EnchantPickerClient.java")"
+          cat > 'src/main/java/com/enchantpicker/EnchantPickerClient.java' <<'END_OF_FILE'
+          package com.enchantpicker;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.minecraft.client.core.registries.BuiltInClientRegistries;
+          import net.minecraft.client.gui.screens.MenuScreens;
+          import net.minecraft.core.WritableRegistry;
+
+          public class EnchantPickerClient implements ClientModInitializer {
+          	@Override
+          	public void onInitializeClient() {
+          		MenuScreens.register(
+          				(WritableRegistry<MenuScreens.ScreenConstructor<?, ?>>) BuiltInClientRegistries.MENU_SCREEN,
+          				EnchantPicker.MENU, PickerScreen::new);
+          	}
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/java/com/enchantpicker/PickerMenu.java")"
+          cat > 'src/main/java/com/enchantpicker/PickerMenu.java' <<'END_OF_FILE'
+          package com.enchantpicker;
+
+          import java.util.ArrayList;
+          import java.util.Comparator;
+          import java.util.List;
+
+          import net.minecraft.core.Holder;
+          import net.minecraft.core.registries.Registries;
+          import net.minecraft.tags.EnchantmentTags;
+          import net.minecraft.world.SimpleContainer;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.inventory.AbstractContainerMenu;
+          import net.minecraft.world.inventory.ContainerLevelAccess;
+          import net.minecraft.world.inventory.Slot;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.item.enchantment.Enchantment;
+          import net.minecraft.world.item.enchantment.EnchantmentHelper;
+          import net.minecraft.world.level.block.Blocks;
+
+          /**
+           * Holds one item. The client asks for "enchantment X at level N" through a menu button id;
+           * the server checks the request, then charges or refunds the difference.
+           */
+          public class PickerMenu extends AbstractContainerMenu {
+          	/** Experience levels per enchantment level, charged going up and refunded going down. */
+          	public static final int LEVELS_PER_TIER = 3;
+
+          	static final int ITEM_X = 10;
+          	static final int ITEM_Y = 19;
+          	static final int INVENTORY_X = 44;
+          	static final int INVENTORY_Y = 142;
+
+          	/** Button id = enchantment index * ID_STEP + level (enchantment levels never exceed 255). */
+          	private static final int ID_STEP = 1000;
+
+          	private final SimpleContainer container = new SimpleContainer(1);
+          	private final ContainerLevelAccess access;
+          	/** Every enchantment in an order that is identical on client and server. */
+          	private final List<Holder<Enchantment>> all = new ArrayList<>();
+
+          	public PickerMenu(int id, Inventory inventory) {
+          		this(id, inventory, ContainerLevelAccess.NULL);
+          	}
+
+          	public PickerMenu(int id, Inventory inventory, ContainerLevelAccess access) {
+          		super(EnchantPicker.MENU, id);
+          		this.access = access;
+
+          		inventory.player.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).listElements().forEach(all::add);
+          		// Curses last, everything else by name.
+          		all.sort(Comparator
+          				.comparing((Holder<Enchantment> holder) -> holder.is(EnchantmentTags.CURSE))
+          				.thenComparing(holder -> holder.getRegisteredName()));
+
+          		addSlot(new Slot(container, 0, ITEM_X, ITEM_Y, Slot.Section.INPUT) {
+          			@Override
+          			public boolean mayPlace(ItemStack stack) {
+          				return !enchantmentsFor(stack).isEmpty();
+          			}
+
+          			@Override
+          			public int getMaxStackSize() {
+          				return 1;
+          			}
+          		});
+          		addStandardInventorySlots(inventory, INVENTORY_X, INVENTORY_Y);
+          	}
+
+          	public ItemStack item() {
+          		return container.getItem(0);
+          	}
+
+          	/** Everything that fits this item, plus anything already on it. */
+          	public List<Holder<Enchantment>> enchantmentsFor(ItemStack stack) {
+          		List<Holder<Enchantment>> found = new ArrayList<>();
+          		if (!stack.isEmpty()) {
+          			boolean book = stack.is(Items.BOOK) || stack.is(Items.ENCHANTED_BOOK);
+          			for (Holder<Enchantment> holder : all) {
+          				if (book || holder.value().isSupportedItem(stack) || levelOf(holder, stack) > 0) {
+          					found.add(holder);
+          				}
+          			}
+          		}
+          		return found;
+          	}
+
+          	public static int levelOf(Holder<Enchantment> holder, ItemStack stack) {
+          		return EnchantmentHelper.getEnchantmentsForCrafting(stack).getLevel(holder);
+          	}
+
+          	public static int maxLevel(Holder<Enchantment> holder, ItemStack stack) {
+          		return Math.max(holder.value().getMaxLevel(), levelOf(holder, stack));
+          	}
+
+          	/** An enchantment on the item that blocks this one, or null. */
+          	public static Holder<Enchantment> conflict(Holder<Enchantment> holder, ItemStack stack) {
+          		for (Holder<Enchantment> other : EnchantmentHelper.getEnchantmentsForCrafting(stack).keySet()) {
+          			if (!other.equals(holder) && !Enchantment.areCompatible(holder, other)) {
+          				return other;
+          			}
+          		}
+          		return null;
+          	}
+
+          	/** Highest level the player can pay for, counting what is already on the item. */
+          	public static int affordable(int current, Player player) {
+          		return player.hasInfiniteMaterials() ? Integer.MAX_VALUE : current + player.experienceLevel / LEVELS_PER_TIER;
+          	}
+
+          	public int buttonId(Holder<Enchantment> holder, int level) {
+          		return all.indexOf(holder) * ID_STEP + level;
+          	}
+
+          	@Override
+          	public boolean clickMenuButton(Player player, int id) {
+          		int index = id / ID_STEP;
+          		int wanted = id % ID_STEP;
+          		ItemStack stack = item();
+          		if (id < 0 || index >= all.size() || stack.isEmpty()) {
+          			return false;
+          		}
+          		Holder<Enchantment> holder = all.get(index);
+          		int current = levelOf(holder, stack);
+          		if (wanted == current || wanted > maxLevel(holder, stack) || !enchantmentsFor(stack).contains(holder)) {
+          			return false;
+          		}
+          		if (wanted > current && (conflict(holder, stack) != null || wanted > affordable(current, player))) {
+          			return false;
+          		}
+
+          		if (stack.is(Items.BOOK)) {
+          			stack = stack.transmuteCopy(Items.ENCHANTED_BOOK);
+          		}
+          		EnchantmentHelper.updateEnchantments(stack, list -> list.set(holder, wanted));
+          		if (stack.is(Items.ENCHANTED_BOOK) && EnchantmentHelper.getEnchantmentsForCrafting(stack).isEmpty()) {
+          			stack = stack.transmuteCopy(Items.BOOK);
+          		}
+          		container.setItem(0, stack);
+
+          		if (!player.hasInfiniteMaterials()) {
+          			// Negative when raising (charge), positive when lowering (refund).
+          			player.giveExperienceLevels((current - wanted) * LEVELS_PER_TIER);
+          		}
+          		return true;
+          	}
+
+          	@Override
+          	public ItemStack quickMoveStack(Player player, int index) {
+          		Slot slot = getSlot(index);
+          		ItemStack stack = slot.getItem();
+          		if (stack.isEmpty()) {
+          			return ItemStack.EMPTY;
+          		}
+          		ItemStack before = stack.copy();
+          		boolean moved = index == 0
+          				? moveItemStackTo(stack, 1, slots.size(), true)
+          				: moveItemStackTo(stack, 0, 1, false);
+          		if (!moved) {
+          			return ItemStack.EMPTY;
+          		}
+          		if (stack.isEmpty()) {
+          			slot.setByPlayer(ItemStack.EMPTY);
+          		} else {
+          			slot.setChanged();
+          		}
+          		// Moving one item out of a stack is a complete move, so do not repeat it.
+          		return index == 0 ? before : ItemStack.EMPTY;
+          	}
+
+          	@Override
+          	public boolean stillValid(Player player) {
+          		return stillValid(access, player, Blocks.ENCHANTING_TABLE);
+          	}
+
+          	@Override
+          	public void removed(Player player) {
+          		super.removed(player);
+          		access.execute((level, pos) -> clearContainer(player, container));
+          	}
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/java/com/enchantpicker/PickerScreen.java")"
+          cat > 'src/main/java/com/enchantpicker/PickerScreen.java' <<'END_OF_FILE'
+          package com.enchantpicker;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphicsExtractor;
+          import net.minecraft.client.gui.components.AbstractSliderButton;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.Tooltip;
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.core.Holder;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.inventory.Slot;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.enchantment.Enchantment;
+
+          public class PickerScreen extends AbstractContainerScreen<PickerMenu> {
+          	private static final int WIDTH = 248;
+          	private static final int HEIGHT = 224;
+          	private static final int COLUMNS = 2;
+          	private static final int ROWS = 5;
+          	private static final int PER_PAGE = COLUMNS * ROWS;
+          	private static final int TEXT = 0xFF404040;
+          	/** How long a slider waits for the server's answer before it follows the item again. */
+          	private static final int SYNC_DELAY = 10;
+
+          	private final Player player;
+          	private final List<LevelSlider> sliders = new ArrayList<>();
+          	private List<Holder<Enchantment>> shown = List.of();
+          	private int page;
+
+          	public PickerScreen(PickerMenu menu, Inventory inventory, Component title) {
+          		super(menu, inventory, title, WIDTH, HEIGHT);
+          		this.player = inventory.player;
+          		this.titleLabelX = 8;
+          		this.titleLabelY = 6;
+          		this.inventoryLabelX = PickerMenu.INVENTORY_X;
+          		this.inventoryLabelY = PickerMenu.INVENTORY_Y - 11;
+          	}
+
+          	private int pages() {
+          		return Math.max(1, (shown.size() + PER_PAGE - 1) / PER_PAGE);
+          	}
+
+          	@Override
+          	protected void init() {
+          		super.init();
+          		sliders.clear();
+          		int first = page * PER_PAGE;
+          		for (int i = 0; i < PER_PAGE && first + i < shown.size(); i++) {
+          			LevelSlider slider = new LevelSlider(
+          					leftPos + 8 + (i % COLUMNS) * 118, topPos + 40 + (i / COLUMNS) * 18, shown.get(first + i));
+          			sliders.add(slider);
+          			addRenderableWidget(slider);
+          		}
+          		if (page > 0) {
+          			addRenderableWidget(Button.builder(Component.literal("<"), button -> turnPage(-1))
+          					.bounds(leftPos + WIDTH - 52, topPos + 15, 20, 20).build());
+          		}
+          		if (page + 1 < pages()) {
+          			addRenderableWidget(Button.builder(Component.literal(">"), button -> turnPage(1))
+          					.bounds(leftPos + WIDTH - 28, topPos + 15, 20, 20).build());
+          		}
+          	}
+
+          	private void turnPage(int step) {
+          		page += step;
+          		rebuildWidgets();
+          	}
+
+          	@Override
+          	protected void containerTick() {
+          		super.containerTick();
+          		List<Holder<Enchantment>> now = menu.enchantmentsFor(menu.item());
+          		if (!now.equals(shown)) {
+          			shown = now;
+          			page = 0;
+          			rebuildWidgets();
+          		}
+          		sliders.forEach(LevelSlider::follow);
+          	}
+
+          	// ---- drawing ----
+
+          	@Override
+          	public void extractBackground(GuiGraphicsExtractor graphics) {
+          		super.extractBackground(graphics);
+          		int right = leftPos + WIDTH;
+          		int bottom = topPos + HEIGHT;
+          		graphics.fill(leftPos - 1, topPos - 1, right + 1, bottom + 1, 0xFF000000);
+          		graphics.fill(leftPos, topPos, right, bottom, 0xFFFFFFFF);
+          		graphics.fill(leftPos + 2, topPos + 2, right, bottom, 0xFF555555);
+          		graphics.fill(leftPos + 2, topPos + 2, right - 2, bottom - 2, 0xFFC6C6C6);
+          		for (Slot slot : menu.slots) {
+          			int x = leftPos + slot.x;
+          			int y = topPos + slot.y;
+          			graphics.fill(x - 1, y - 1, x + 17, y + 17, 0xFF373737);
+          			graphics.fill(x, y, x + 17, y + 17, 0xFFFFFFFF);
+          			graphics.fill(x, y, x + 16, y + 16, 0xFF8B8B8B);
+          		}
+          	}
+
+          	@Override
+          	public void extractRenderState(GuiGraphicsExtractor graphics) {
+          		super.extractRenderState(graphics);
+          		int x = leftPos + 34;
+          		graphics.text(font, Component.translatable("enchantpicker.your_levels", player.experienceLevel),
+          				x, topPos + 18, TEXT, false);
+          		if (shown.isEmpty()) {
+          			graphics.text(font, Component.translatable("enchantpicker.put_item"), x, topPos + 28, TEXT, false);
+          		} else if (pages() > 1) {
+          			graphics.text(font, Component.translatable("enchantpicker.page", page + 1, pages()),
+          					x, topPos + 28, TEXT, false);
+          		}
+          	}
+
+          	// ---- dragging: container screens keep drag events for slots, so pass them on ----
+
+          	private LevelSlider dragged() {
+          		return isDragging() && getFocused() instanceof LevelSlider slider ? slider : null;
+          	}
+
+          	@Override
+          	public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+          		LevelSlider slider = dragged();
+          		return slider != null ? slider.mouseDragged(event, dx, dy) : super.mouseDragged(event, dx, dy);
+          	}
+
+          	@Override
+          	public boolean mouseReleased(MouseButtonEvent event) {
+          		LevelSlider slider = dragged();
+          		if (slider == null) {
+          			return super.mouseReleased(event);
+          		}
+          		slider.mouseReleased(event);
+          		setDragging(false);
+          		setFocused(null);
+          		return true;
+          	}
+
+          	/** Far left is 0 (not on the item); every notch to the right is one level. */
+          	private class LevelSlider extends AbstractSliderButton {
+          		private final Holder<Enchantment> enchantment;
+          		private int max;
+          		private int level;
+          		private int wait;
+
+          		LevelSlider(int x, int y, Holder<Enchantment> enchantment) {
+          			super(x, y, 114, 16, Component.empty(), 0.0);
+          			this.enchantment = enchantment;
+          			follow();
+          		}
+
+          		/** Match the item, unless the player is busy with this slider. */
+          		void follow() {
+          			ItemStack stack = menu.item();
+          			if (dragged() == this) {
+          				return;
+          			}
+          			if (wait > 0) {
+          				wait--;
+          				return;
+          			}
+          			if (stack.isEmpty()) {
+          				return;
+          			}
+          			max = PickerMenu.maxLevel(enchantment, stack);
+          			show(PickerMenu.levelOf(enchantment, stack));
+
+          			Holder<Enchantment> conflict = PickerMenu.conflict(enchantment, stack);
+          			active = conflict == null || level > 0;
+          			setTooltip(Tooltip.create(conflict == null
+          					? Component.translatable("enchantpicker.price", PickerMenu.LEVELS_PER_TIER)
+          					: Component.translatable("enchantpicker.conflict", conflict.value().description())));
+          		}
+
+          		private void show(int newLevel) {
+          			level = newLevel;
+          			value = max == 0 ? 0.0 : (double) level / max;
+          			updateMessage();
+          		}
+
+          		@Override
+          		protected void updateMessage() {
+          			setMessage(Component.empty().append(enchantment.value().description())
+          					.append(": " + level + "/" + max));
+          		}
+
+          		@Override
+          		protected void applyValue() {
+          			ItemStack stack = menu.item();
+          			int current = PickerMenu.levelOf(enchantment, stack);
+          			int limit = PickerMenu.conflict(enchantment, stack) != null
+          					? current : PickerMenu.affordable(current, player);
+          			int before = level;
+          			show(Math.min((int) Math.round(value * max), limit));
+          			if (level != before) {
+          				wait = SYNC_DELAY;
+          				Minecraft.getInstance().gameMode.handleInventoryButtonClick(
+          						menu.containerId, menu.buttonId(enchantment, level));
+          			}
+          		}
+          	}
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/resources/assets/enchantpicker/lang/ar_sa.json")"
+          cat > 'src/main/resources/assets/enchantpicker/lang/ar_sa.json' <<'END_OF_FILE'
+          {
+          	"enchantpicker.title": "اختر التطويرات",
+          	"enchantpicker.your_levels": "ليفلاتك: %s",
+          	"enchantpicker.put_item": "حط الآيتم في الخانة",
+          	"enchantpicker.page": "صفحة %s من %s",
+          	"enchantpicker.price": "كل تكة بـ %s ليفل، وترجع لك إذا نزّلتها",
+          	"enchantpicker.conflict": "يتعارض مع: %s"
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/resources/assets/enchantpicker/lang/en_us.json")"
+          cat > 'src/main/resources/assets/enchantpicker/lang/en_us.json' <<'END_OF_FILE'
+          {
+          	"enchantpicker.title": "Choose Enchantments",
+          	"enchantpicker.your_levels": "Your levels: %s",
+          	"enchantpicker.put_item": "Put an item in the slot",
+          	"enchantpicker.page": "Page %s of %s",
+          	"enchantpicker.price": "%s levels per step, refunded when lowered",
+          	"enchantpicker.conflict": "Conflicts with: %s"
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname "src/main/resources/fabric.mod.json")"
+          cat > 'src/main/resources/fabric.mod.json' <<'END_OF_FILE'
+          {
+          	"schemaVersion": 1,
+          	"id": "enchantpicker",
+          	"version": "${version}",
+          	"name": "Enchant Picker",
+          	"description": "Sliders for every enchantment at the enchanting table. 3 levels per step, fully refunded.",
+          	"license": "MIT",
+          	"environment": "*",
+          	"entrypoints": {
+          		"main": ["com.enchantpicker.EnchantPicker"],
+          		"client": ["com.enchantpicker.EnchantPickerClient"]
+          	},
+          	"depends": {
+          		"fabricloader": ">=0.20.1",
+          		"minecraft": "~26.4",
+          		"java": ">=25",
+          		"fabric-api": "*"
+          	}
+          }
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.0'
+      - name: Build
+        run: gradle build --stacktrace
+      - name: Publish JAR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest build/libs/enchantpicker-1.1.0+26.4.jar --title "Enchant Picker" --notes "Minecraft 26.4 Fabric" --target "$GITHUB_SHA"
